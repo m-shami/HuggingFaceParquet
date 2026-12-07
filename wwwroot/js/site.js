@@ -38,6 +38,16 @@
         var $downloadForm = $("#download-form");
         var activeJobId = null;
         var pollingTimer = null;
+        var jobIsActive = false;
+        var requestIsStarting = false;
+
+        function updateRequestAvailability() {
+            var disabled = jobIsActive || requestIsStarting;
+            $(".folder-download-button").prop("disabled", disabled);
+            $("#retry-download").prop("disabled", disabled);
+            var hasSelection = $fileTable.find(".file-select:checked").length > 0;
+            $("#download-selected").prop("disabled", disabled || !hasSelection);
+        }
 
         function rememberJob(jobId) {
             activeJobId = jobId || null;
@@ -60,7 +70,7 @@
             });
             $("#select-all").prop("checked", $items.length > 0 && selected.length === $items.length);
             $("#select-all").prop("indeterminate", selected.length > 0 && selected.length < $items.length);
-            $("#download-selected").prop("disabled", selected.length === 0);
+            $("#download-selected").prop("disabled", jobIsActive || requestIsStarting || selected.length === 0);
             var text = selected.length + " file" + (selected.length === 1 ? "" : "s") + " selected";
             if (selected.length) text += " · " + (knownSizes ? formatBytes(totalBytes) : formatBytes(totalBytes) + "+; some sizes unknown");
             $("#selection-summary").text(text);
@@ -75,7 +85,7 @@
             if (!$panel.length) return;
             $panel.prop("hidden", false);
             $("#job-status-title").text(String(job.status || "Download").replace(/([A-Z])/g, " $1").trim());
-            $("#job-summary").text(job.repoId + " · " + job.files.length + " file" + (job.files.length === 1 ? "" : "s"));
+            $("#job-summary").text(job.repoId + " · " + (job.scopeLabel || "Selected files") + " · " + job.files.length + " file" + (job.files.length === 1 ? "" : "s"));
             var percent = job.overallPercent;
             $("#overall-progress-bar").css("width", percent === null || percent === undefined ? (job.status === "Downloading" ? "18%" : "0%") : percent + "%");
             $("#overall-progress-text").text(percent === null || percent === undefined
@@ -87,7 +97,10 @@
             $.each(job.files || [], function (_, file) {
                 var $row = $("<tr>");
                 $row.append($("<td>").append($("<span>").addClass("file-name").text(file.config + "/" + file.split + "/" + file.filename)));
-                $row.append($("<td>").text(file.error ? file.status + " — " + file.error : file.status));
+                var statusText = file.status || "Queued";
+                if (file.attempt > 0 && file.status !== "Completed") statusText += " · attempt " + file.attempt + "/" + (file.maxAttempts || 4);
+                if (file.error) statusText += " — " + file.error;
+                $row.append($("<td>").text(statusText));
                 var progressText = file.percent === null || file.percent === undefined
                     ? formatBytes(file.bytesReceived) + " / " + formatBytes(file.totalBytes)
                     : file.percent + "% · " + formatBytes(file.bytesReceived) + " / " + formatBytes(file.totalBytes);
@@ -97,6 +110,8 @@
             });
 
             var isTerminal = terminal(job.status);
+            jobIsActive = !isTerminal;
+            updateRequestAvailability();
             $("#cancel-download").prop("hidden", isTerminal);
             var hasRetry = isTerminal && (job.files || []).some(function (file) { return file.status === "Failed" || file.status === "Cancelled"; });
             $("#retry-download").prop("hidden", !hasRetry);
@@ -138,15 +153,26 @@
             updateSelection();
         });
 
-        $downloadForm.on("submit", function (event) {
+        $(document).on("submit", ".download-request-form", function (event) {
             event.preventDefault();
-            if (!$fileTable.find(".file-select:checked").length) return;
-            var $button = $("#download-selected").prop("disabled", true).text("Queueing…");
+            var $form = $(this);
+            if ($form.is($downloadForm) && !$fileTable.find(".file-select:checked").length) return;
+            if (jobIsActive || requestIsStarting) return;
+            var $button = $form.find("button[type='submit']").first();
+            var idleLabel = $button.attr("data-idle-label") || $.trim($button.text());
+            requestIsStarting = true;
+            updateRequestAvailability();
+            $button.text("Queueing…");
             $("#download-error").prop("hidden", true).text("");
-            $.ajax({ url: $downloadForm.attr("action"), method: "POST", data: $downloadForm.serialize() })
-                .done(function (job) { pollJob(job.jobId); })
+            $.ajax({ url: $form.attr("action"), method: "POST", data: $form.serialize() })
+                .done(function (job) { jobIsActive = true; pollJob(job.jobId); })
                 .fail(function (xhr) { $("#download-error").text(safeError(xhr, "Could not start the download.")).prop("hidden", false); })
-                .always(function () { $button.text("Download selected"); updateSelection(); });
+                .always(function () {
+                    requestIsStarting = false;
+                    $button.text(idleLabel);
+                    updateSelection();
+                    updateRequestAvailability();
+                });
         });
 
         $("#cancel-download").on("click", function () {
@@ -157,10 +183,13 @@
         });
 
         $("#retry-download").on("click", function () {
-            if (!activeJobId) return;
+            if (!activeJobId || jobIsActive || requestIsStarting) return;
+            requestIsStarting = true;
+            updateRequestAvailability();
             $.ajax({ url: "/Downloads/Retry", method: "POST", data: { id: activeJobId, __RequestVerificationToken: antiForgeryToken() } })
-                .done(function (job) { pollJob(job.jobId); })
-                .fail(function (xhr) { $("#download-error").text(safeError(xhr, "Could not retry failed files.")).prop("hidden", false); });
+                .done(function (job) { jobIsActive = true; pollJob(job.jobId); })
+                .fail(function (xhr) { $("#download-error").text(safeError(xhr, "Could not retry failed files.")).prop("hidden", false); })
+                .always(function () { requestIsStarting = false; updateRequestAvailability(); });
         });
         updateSelection();
 

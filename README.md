@@ -19,8 +19,10 @@ Open the app at `http://localhost:3000`. No Hugging Face token or database is re
 ## Behavior and storage
 
 - Downloads are streamed one at a time; each completed file is placed under `wwwroot/download/{owner}/{repo}/{config}/{split}/`.
+- Use **Download all** beside a config or split to queue every currently listed Parquet shard in that folder; the split page also has a whole-split action. A single folder job is limited to 10,000 files.
+- Each shard is attempted up to four times for transient failures. Response-header and idle-read timeouts bound stalled requests, partial files are removed between attempts, and a shard that still fails is recorded as failed while the worker proceeds to later shards.
 - The `wwwroot/download` contents are ignored by Git so user data is not included in source checkpoints.
-- The MVC app discovers downloads by scanning disk; there is no database. Download queue/progress state is in memory and is lost on app restart.
+- The MVC app discovers downloads by scanning disk; there is no database. Download queue/progress state is in memory, processed sequentially by one worker, and is lost on app restart.
 - Files under `wwwroot` are public static files. Do not use this app for private data or expose it to an untrusted audience without changing its access model.
 - A managed hosted container's filesystem is ephemeral; local disk downloads may disappear after restart or replacement. Use a trusted self-hosted/local instance for durable files, or add durable storage in a future version.
 - Remote preview depends on the Hugging Face Dataset Viewer being available for that dataset/config/split. If not, download a shard and use local preview.

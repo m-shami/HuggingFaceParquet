@@ -70,8 +70,8 @@
             <div>
                 <p class="eyebrow">REPOSITORY</p>
                 <h2 id="files-title"><code>@Model.RepoId</code></h2>
-                <p class="muted">
-                    @Model.TotalFileCount file@(Model.TotalFileCount == 1 ? "" : "s") total
+                    <p class="muted">
+                        @Model.TotalFileCount file@(Model.TotalFileCount == 1 ? "" : "s") total
                     · @Model.TotalItems @(showingFolders ? folderLabel : "shard" + (Model.TotalItems == 1 ? "" : "s")) here
                     @if (Model.TotalPages > 1)
                     {
@@ -80,6 +80,18 @@
                 </p>
             </div>
             <div class="result-actions">
+                @if (!string.IsNullOrEmpty(Model.BrowseSplit) && showingFiles)
+                {
+                    <form class="download-request-form folder-download-form" asp-controller="Downloads" asp-action="Start" method="post">
+                        @Html.AntiForgeryToken()
+                        <input type="hidden" name="RepoId" value="@Model.RepoId" />
+                        <input type="hidden" name="TargetConfig" value="@Model.BrowseConfig" />
+                        <input type="hidden" name="TargetSplit" value="@Model.BrowseSplit" />
+                        <button class="button button-primary folder-download-button" type="submit" data-idle-label="Download entire split">
+                            Download all @Model.TotalItems shard@(Model.TotalItems == 1 ? "" : "s") in this split
+                        </button>
+                    </form>
+                }
                 @{
                     var previewLinks = Model.PreviewGroups.AsEnumerable();
                     if (!string.IsNullOrEmpty(Model.BrowseConfig))
@@ -125,6 +137,7 @@
                                 <th>Type</th>
                                 <th class="numeric">Files</th>
                                 <th class="numeric">Size</th>
+                                <th>Actions</th>
                             </tr>
                         </thead>
                         <tbody>
@@ -140,6 +153,21 @@
                                 <td><span class="tag tag-muted">@folder.Kind</span></td>
                                 <td class="numeric">@folder.FileCount</td>
                                 <td class="numeric">@folder.SizeLabel</td>
+                                <td>
+                                    <form class="download-request-form folder-download-form" asp-controller="Downloads" asp-action="Start" method="post">
+                                        @Html.AntiForgeryToken()
+                                        <input type="hidden" name="RepoId" value="@Model.RepoId" />
+                                        <input type="hidden" name="TargetConfig" value="@(folder.Kind == "config" ? folder.Name : Model.BrowseConfig)" />
+                                        @if (folder.Kind == "split")
+                                        {
+                                            <input type="hidden" name="TargetSplit" value="@folder.Name" />
+                                        }
+                                        <button class="button button-quiet button-small folder-download-button" type="submit"
+                                                data-idle-label="Download all" aria-label="Download all @folder.FileCount Parquet files in @folder.Name">
+                                            Download all
+                                        </button>
+                                    </form>
+                                </td>
                             </tr>
                         }
                         </tbody>
@@ -172,7 +200,7 @@
         }
         else if (showingFiles)
         {
-            <form id="download-form" class="panel file-panel" asp-controller="Downloads" asp-action="Start" method="post">
+            <form id="download-form" class="panel file-panel download-request-form" asp-controller="Downloads" asp-action="Start" method="post">
                 @Html.AntiForgeryToken()
                 <input type="hidden" name="RepoId" value="@Model.RepoId" />
                 <div class="table-toolbar">

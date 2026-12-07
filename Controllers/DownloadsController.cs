@@ -12,6 +12,8 @@ public sealed class DownloadsController(
     DownloadManager downloadManager,
     ILogger<DownloadsController> logger) : Controller
 {
+    private const int MaxFilesPerJob = 10_000;
+
     [HttpGet("")]
     [ResponseCache(Duration = 0, Location = ResponseCacheLocation.None, NoStore = true)]
     public IActionResult Index() => View(new DownloadedFilesViewModel { Files = fileStore.ListAll().ToList() });
@@ -34,17 +36,41 @@ public sealed class DownloadsController(
             foreach (var file in validFiles)
                 file.Id = RepositoryIdParser.CreateFileId(file.Dataset, file.Config, file.Split, file.Url);
 
-            var requestedIds = form.SelectAll ? validFiles.Select(file => file.Id).ToHashSet(StringComparer.Ordinal)
-                : form.FileIds.Where(id => !string.IsNullOrWhiteSpace(id)).ToHashSet(StringComparer.Ordinal);
-            if (requestedIds.Count == 0) return BadRequest(new { error = "Select at least one Parquet file." });
+            var hasConfigTarget = !string.IsNullOrWhiteSpace(form.TargetConfig);
+            var hasSplitTarget = !string.IsNullOrWhiteSpace(form.TargetSplit);
+            if (hasSplitTarget && !hasConfigTarget)
+                return BadRequest(new { error = "Choose a config before requesting a split folder." });
 
-            var selected = validFiles.Where(file => requestedIds.Contains(file.Id)).ToList();
-            if (selected.Count != requestedIds.Count) return BadRequest(new { error = "One or more selected files are no longer listed by the Hub. Refresh the repository listing and try again." });
-            if (selected.Count > 250) return BadRequest(new { error = "A single job is limited to 250 files. Select a smaller batch." });
+            List<ParquetFileDto> selected;
+            string scopeLabel;
+            if (hasConfigTarget)
+            {
+                if (form.SelectAll || form.FileIds.Any(id => !string.IsNullOrWhiteSpace(id)))
+                    return BadRequest(new { error = "Choose either a folder download or individual files, not both." });
+
+                selected = validFiles.Where(file => string.Equals(file.Config, form.TargetConfig, StringComparison.Ordinal)
+                    && (!hasSplitTarget || string.Equals(file.Split, form.TargetSplit, StringComparison.Ordinal))).ToList();
+                if (selected.Count == 0)
+                    return BadRequest(new { error = "That config/split folder is no longer listed or contains no Parquet files. Refresh the repository and try again." });
+                scopeLabel = hasSplitTarget ? $"{form.TargetConfig} / {form.TargetSplit}" : $"{form.TargetConfig} (all splits)";
+            }
+            else
+            {
+                var requestedIds = form.SelectAll ? validFiles.Select(file => file.Id).ToHashSet(StringComparer.Ordinal)
+                    : form.FileIds.Where(id => !string.IsNullOrWhiteSpace(id)).ToHashSet(StringComparer.Ordinal);
+                if (requestedIds.Count == 0) return BadRequest(new { error = "Select at least one Parquet file." });
+
+                selected = validFiles.Where(file => requestedIds.Contains(file.Id)).ToList();
+                if (selected.Count != requestedIds.Count) return BadRequest(new { error = "One or more selected files are no longer listed by the Hub. Refresh the repository listing and try again." });
+                scopeLabel = "Selected files";
+            }
+
+            if (selected.Count > MaxFilesPerJob)
+                return BadRequest(new { error = $"This job contains {selected.Count:N0} files, above the {MaxFilesPerJob:N0}-file safety limit. Open a smaller folder or choose a narrower split." });
             var invalidSize = selected.FirstOrDefault(file => file.Size is < 0);
             if (invalidSize is not null) return BadRequest(new { error = "The Hub returned an invalid file size." });
 
-            var job = await downloadManager.StartAsync(repo.FullId, selected, cancellationToken);
+            var job = await downloadManager.StartAsync(repo.FullId, selected, cancellationToken, scopeLabel);
             return Json(job);
         }
         catch (HuggingFaceApiException ex)

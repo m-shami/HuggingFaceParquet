@@ -13,13 +13,17 @@ public sealed class DownloadManager
         SingleWriter = false
     });
 
-    public async Task<DownloadJobSnapshot> StartAsync(string repoId, IEnumerable<ParquetFileDto> files, CancellationToken cancellationToken)
+    public async Task<DownloadJobSnapshot> StartAsync(
+        string repoId,
+        IEnumerable<ParquetFileDto> files,
+        CancellationToken cancellationToken,
+        string scopeLabel = "Selected files")
     {
         PruneOldJobs();
         var uniqueFiles = files.GroupBy(file => file.Id, StringComparer.Ordinal).Select(group => group.First()).ToList();
         if (uniqueFiles.Count == 0) throw new ArgumentException("Choose at least one Parquet file.", nameof(files));
 
-        var state = new DownloadJobState(Guid.NewGuid().ToString("N"), repoId, uniqueFiles);
+        var state = new DownloadJobState(Guid.NewGuid().ToString("N"), repoId, uniqueFiles, scopeLabel);
         if (!_jobs.TryAdd(state.Id, state)) throw new InvalidOperationException("Could not create the download job.");
         try
         {
@@ -56,7 +60,9 @@ public sealed class DownloadManager
             if (!IsTerminal(state.Status)) return null;
             retryFiles = state.Files.Where(item => item.Status != "Completed").Select(item => item.File).ToList();
         }
-        return retryFiles.Count == 0 ? null : await StartAsync(state.RepoId, retryFiles, cancellationToken);
+        return retryFiles.Count == 0
+            ? null
+            : await StartAsync(state.RepoId, retryFiles, cancellationToken, state.ScopeLabel);
     }
 
     internal ValueTask<DownloadJobState> DequeueAsync(CancellationToken cancellationToken) => _queue.Reader.ReadAsync(cancellationToken);
@@ -81,6 +87,18 @@ public sealed class DownloadManager
             item.Status = status;
             item.Error = error;
             if (totalBytes is >= 0) item.TotalBytes = totalBytes;
+        }
+    }
+
+    internal void SetFileAttempt(DownloadJobState state, string fileId, int attempt, string status)
+    {
+        lock (state.Sync)
+        {
+            var item = state.Files.FirstOrDefault(file => file.File.Id == fileId);
+            if (item is null) return;
+            item.Attempt = Math.Max(0, attempt);
+            item.Status = status;
+            item.Error = null;
         }
     }
 
@@ -112,7 +130,8 @@ public sealed class DownloadManager
     {
         lock (state.Sync)
         {
-            foreach (var item in state.Files.Where(file => file.Status == "Queued")) item.Status = "Cancelled";
+            foreach (var item in state.Files.Where(file => file.Status == "Queued"))
+                item.Status = "Cancelled";
         }
     }
 
@@ -132,6 +151,7 @@ public sealed class DownloadManager
             {
                 JobId = state.Id,
                 RepoId = state.RepoId,
+                ScopeLabel = state.ScopeLabel,
                 Status = state.Status,
                 OverallPercent = overallPercent,
                 BytesReceived = received,
@@ -148,6 +168,8 @@ public sealed class DownloadManager
                     Percent = item.Status == "Completed" ? 100
                         : item.TotalBytes is > 0 ? (int)Math.Clamp((decimal)item.BytesReceived * 100m / item.TotalBytes.Value, 0m, 99m)
                         : null,
+                    Attempt = item.Attempt,
+                    MaxAttempts = DownloadWorker.MaxAttempts,
                     Status = item.Status,
                     Error = item.Error
                 }).ToList()
@@ -158,20 +180,26 @@ public sealed class DownloadManager
     private void PruneOldJobs()
     {
         var expiry = DateTimeOffset.UtcNow.AddHours(-12);
-        foreach (var item in _jobs.Values)
+        foreach (var state in _jobs.Values)
         {
-            if (item.CreatedAt < expiry && IsTerminal(item.Status) && _jobs.TryRemove(item.Id, out var removed))
-                removed.Cancellation.Dispose();
+            DownloadJobState? removed = null;
+            lock (state.Sync)
+            {
+                if (state.CreatedAt < expiry && IsTerminal(state.Status) && _jobs.TryRemove(state.Id, out var found))
+                    removed = found;
+            }
+            removed?.Cancellation.Dispose();
         }
     }
 
     private static bool IsTerminal(string status) => status is "Completed" or "CompletedWithErrors" or "Cancelled" or "Failed";
 }
 
-internal sealed class DownloadJobState(string id, string repoId, IReadOnlyList<ParquetFileDto> files)
+internal sealed class DownloadJobState(string id, string repoId, IReadOnlyList<ParquetFileDto> files, string scopeLabel)
 {
     public string Id { get; } = id;
     public string RepoId { get; } = repoId;
+    public string ScopeLabel { get; } = scopeLabel;
     public DateTimeOffset CreatedAt { get; } = DateTimeOffset.UtcNow;
     public object Sync { get; } = new();
     public CancellationTokenSource Cancellation { get; } = new();
@@ -185,6 +213,7 @@ internal sealed class DownloadFileState(ParquetFileDto file)
     public ParquetFileDto File { get; } = file;
     public long BytesReceived { get; set; }
     public long? TotalBytes { get; set; } = file.Size;
+    public int Attempt { get; set; }
     public string Status { get; set; } = "Queued";
     public string? Error { get; set; }
 }
